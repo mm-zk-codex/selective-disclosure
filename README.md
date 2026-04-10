@@ -50,40 +50,48 @@ cd host && cargo build --release && cd ..
 
 Three subcommands: `generate-vk`, `prove`, and `verify`.
 
+The diamond proxy address is auto-discovered from L2 (`zks_getBridgehubContract`)
+and L1 (`bridgehub.getZKChain(chainId)`), so you don't need to provide it.
+
+By default, `prove` generates a real CPU proof. Pass `--dev` for a fast
+fake proof (useful during development or when the CPU prover runs out of memory).
+
 ### 1. Generate Verification Key
 
 ```bash
 cd host
-cargo run --release -- generate-vk --output vk.bin
+cargo run --release -- generate-vk
 ```
 
-The VK is derived from the guest binary and only needs to be generated once (or when the guest changes).
+The VK is derived from the guest binary and only needs to be generated once
+(or when the guest changes). Use `--dev` to generate a dev VK matching dev proofs.
 
 ### 2. Generate Proof
 
 ```bash
 cargo run --release -- prove \
-  --tx-hash 0x<transaction_hash> \
-  --diamond-proxy 0x<diamond_proxy_address> \
-  --output proof.bin \
-  --public-output public.json
+  --tx-hash 0x<transaction_hash>
 ```
 
-This fetches all witness data from L1/L2 (including the Merkle tree preimage via `zks_getProof`), runs the ZK circuit, and outputs:
+This automatically:
+1. Discovers the diamond proxy via bridgehub
+2. Finds which L1 batch contains the transaction
+3. Fetches the Merkle tree preimage via `zks_getProof`
+4. Fetches block headers and transaction lists
+5. Runs the ZK circuit and generates a proof
+
+Outputs:
 - `proof.bin` -- the serialized ZK proof
 - `public.json` -- public data (batch_number, stored_batch_hash, tx_hash, diamond_proxy)
 
 ### 3. Verify
 
 ```bash
-cargo run --release -- verify \
-  --proof proof.bin \
-  --vk vk.bin \
-  --public-data public.json
+cargo run --release -- verify
 ```
 
-The verifier:
-1. Loads proof + VK + public data (no L2 access needed)
+The verifier needs no L2 access:
+1. Loads proof + VK + public data from files
 2. Checks the proof output matches `keccak256(stored_batch_hash || tx_hash)`
 3. Queries L1 to confirm `storedBatchHash(batch_number)` matches
 
@@ -91,16 +99,14 @@ The verifier:
 
 ```bash
 # One-time: generate VK
-cargo run --release -- generate-vk
+cargo run --release -- generate-vk --dev
 
 # Prover: generate proof for a transaction
-cargo run --release -- prove \
-  --tx-hash 0x3bfc05ac296b2885a17cc1db356a2d58a2f46fc7a628290a1c20dd7426d43d8f \
-  --diamond-proxy 0x18F438bC08D755E164A7AE7C077e2Ea93B0179ef
+cargo run --release -- prove --dev \
+  --tx-hash 0x3bfc05ac296b2885a17cc1db356a2d58a2f46fc7a628290a1c20dd7426d43d8f
 
 # Verifier: check the proof (only needs L1 access)
-cargo run --release -- verify \
-  --proof proof.bin --vk vk.bin --public-data public.json
+cargo run --release -- verify
 ```
 
 Output:
@@ -109,9 +115,10 @@ Output:
 
   Batch: 11
   Tx: 0x3bfc05ac296b2885a17cc1db356a2d58a2f46fc7a628290a1c20dd7426d43d8f
+  storedBatchHash: 0x7fbfcd48b2e64edb...
 
 [1/2] Verifying proof...
-  Cryptographic proof verified against VK
+  Dev proof output and VK verified
 
 [2/2] Verifying against L1...
   storedBatchHash(11) matches L1

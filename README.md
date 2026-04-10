@@ -34,7 +34,8 @@ The verifier only needs:
 - Rust nightly (2026-02-10)
 - `cargo-airbender` CLI (`cargo install --path ../airbender-platform/crates/cargo-airbender --no-default-features`)
 - `cargo-binutils` (`cargo install cargo-binutils`)
-- Running zkSync OS chain >= v0.18.0 (needs `zks_getProof` RPC), L2 on port 5050, L1 on port 5010
+- A zkSync OS chain >= v0.18.0 (needs `zks_getProof` and `unstable_getBatchByBlockNumber` RPCs)
+- L1 RPC access (to verify `storedBatchHash` on-chain)
 
 ## Build
 
@@ -70,15 +71,21 @@ The VK is derived from the guest binary and only needs to be generated once
 
 ```bash
 cargo run --release -- prove \
-  --tx-hash 0x<transaction_hash>
+  --tx-hash 0x<transaction_hash> \
+  --l2-rpc <l2_url> \
+  --l1-rpc <l1_url>
 ```
 
+L2 and L1 RPC URLs default to `http://localhost:5050` and `http://localhost:5010`.
+For mainnet or other chains, pass them explicitly.
+
 This automatically:
-1. Discovers the diamond proxy via bridgehub
-2. Finds which L1 batch contains the transaction
+1. Discovers the diamond proxy via L2 `zks_getBridgehubContract` + L1 `bridgehub.getZKChain(chainId)`
+2. Finds which batch contains the transaction via `unstable_getBatchByBlockNumber`
 3. Fetches the Merkle tree preimage via `zks_getProof`
 4. Fetches block headers and transaction lists
-5. Runs the ZK circuit and generates a proof
+5. Verifies everything against L1 `storedBatchHash`
+6. Runs the ZK circuit and generates a proof
 
 Outputs:
 - `proof.bin` -- the serialized ZK proof
@@ -95,13 +102,15 @@ The verifier needs no L2 access:
 2. Checks the proof output matches `keccak256(stored_batch_hash || tx_hash)`
 3. Queries L1 to confirm `storedBatchHash(batch_number)` matches
 
-## Example
+## Examples
+
+### Local chain
 
 ```bash
 # One-time: generate VK
 cargo run --release -- generate-vk --dev
 
-# Prover: generate proof for a transaction
+# Prover: generate proof
 cargo run --release -- prove --dev \
   --tx-hash 0x3bfc05ac296b2885a17cc1db356a2d58a2f46fc7a628290a1c20dd7426d43d8f
 
@@ -109,21 +118,35 @@ cargo run --release -- prove --dev \
 cargo run --release -- verify
 ```
 
+### Mainnet (zkSync OS mainnet-dawn)
+
+```bash
+cargo run --release -- generate-vk --dev
+
+cargo run --release -- prove --dev \
+  --tx-hash 0x484cb189222ea3bcc9505d32feaf2c1e3751247254d2cc55db1eb5947ffc8f79 \
+  --l2-rpc https://zksync-os-mainnet-dawn.zksync.io \
+  --l1-rpc https://mainnet.infura.io/v3/<your_key>
+
+cargo run --release -- verify \
+  --l1-rpc https://mainnet.infura.io/v3/<your_key>
+```
+
 Output:
 ```
 === Selective Disclosure Verifier ===
 
-  Batch: 11
-  Tx: 0x3bfc05ac296b2885a17cc1db356a2d58a2f46fc7a628290a1c20dd7426d43d8f
-  storedBatchHash: 0x7fbfcd48b2e64edb...
+  Batch: 3171
+  Tx: 0x484cb189222ea3bcc9505d32feaf2c1e3751247254d2cc55db1eb5947ffc8f79
+  storedBatchHash: 0x8c8610d4a7ed3976...
 
 [1/2] Verifying proof...
   Dev proof output and VK verified
 
 [2/2] Verifying against L1...
-  storedBatchHash(11) matches L1
+  storedBatchHash(3171) matches L1 at 0xb6d615084d7a72bf...
 
-=== VERIFIED: tx 0x3bfc05ac... was included in batch 11 ===
+=== VERIFIED: tx 0x484cb189... was included in batch 3171 ===
 ```
 
 ## Architecture

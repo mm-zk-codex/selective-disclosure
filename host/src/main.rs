@@ -59,14 +59,14 @@ async fn main() -> Result<()> {
     let batch_number = fetch::find_batch_number(&client, &cli.l1_rpc, &cli.l2_rpc, &cli.diamond_proxy, &tx_hash).await
         .context("find batch")?;
 
-    // Resolve merkle_root and leaf_count (via zks_getProof or CLI flags)
-    let (merkle_root, leaf_count) = resolve_tree_preimage(&cli, &client, batch_number).await?;
-    println!("  merkle_root: 0x{}", hex::encode(merkle_root));
-    println!("  leaf_count: {}", leaf_count);
+    // Resolve full state commitment preimage (via zks_getProof or CLI flags)
+    let preimage = resolve_tree_preimage(&cli, &client, batch_number).await?;
+    println!("  merkle_root: 0x{}", hex::encode(preimage.merkle_root));
+    println!("  leaf_count: {}", preimage.leaf_count);
 
     let w = fetch::fetch_witness(
         &cli.l1_rpc, &cli.l2_rpc, &cli.diamond_proxy,
-        &tx_hash, merkle_root, leaf_count,
+        &tx_hash, &preimage,
     ).await.context("fetch witness")?;
 
     println!("  Batch: {}, Block: {}, Txs in block: {}", w.batch_number, w.block_number, w.tx_hashes.len());
@@ -149,14 +149,21 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn resolve_tree_preimage(cli: &Cli, client: &reqwest::Client, batch_number: u64) -> Result<([u8; 32], u64)> {
+async fn resolve_tree_preimage(cli: &Cli, client: &reqwest::Client, batch_number: u64) -> Result<tree::StatePreimage> {
     if let (Some(mr), Some(lc)) = (&cli.merkle_root, cli.leaf_count) {
-        return Ok((parse_hash32(mr)?, lc));
+        // Manual mode: caller must also provide block_hashes_blake and timestamp externally.
+        // For now, still fetch the rest from zks_getProof.
+        println!("  Using manual merkle_root/leaf_count, fetching rest via zks_getProof...");
+        let mut preimage = tree::fetch_state_preimage(client, &cli.l2_rpc, batch_number).await
+            .context("failed to fetch tree preimage via zks_getProof")?;
+        preimage.merkle_root = parse_hash32(mr)?;
+        preimage.leaf_count = lc;
+        return Ok(preimage);
     }
 
-    println!("  Fetching tree preimage via zks_getProof...");
-    tree::fetch_tree_preimage(client, &cli.l2_rpc, batch_number).await
-        .context("failed to fetch tree preimage via zks_getProof")
+    println!("  Fetching state preimage via zks_getProof...");
+    tree::fetch_state_preimage(client, &cli.l2_rpc, batch_number).await
+        .context("failed to fetch state preimage via zks_getProof")
 }
 
 async fn fetch_rpc(client: &reqwest::Client, url: &str, method: &str, params: &serde_json::Value) -> Result<serde_json::Value> {

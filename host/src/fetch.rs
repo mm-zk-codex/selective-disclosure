@@ -54,11 +54,14 @@ pub async fn fetch_witness(
     l2_rpc: &str,
     diamond_proxy: &str,
     tx_hash: &[u8; 32],
-    merkle_root: [u8; 32],
-    leaf_count: u64,
+    state_preimage: &crate::tree::StatePreimage,
 ) -> Result<Witness> {
     let client = reqwest::Client::new();
     let tx_hash_hex = format!("0x{}", hex::encode(tx_hash));
+
+    let merkle_root = state_preimage.merkle_root;
+    let leaf_count = state_preimage.leaf_count;
+    let block_hashes_blake = state_preimage.block_hashes_blake;
 
     // 1. Get tx receipt to find its block
     let receipt: serde_json::Value = rpc(&client, l2_rpc, "eth_getTransactionReceipt", &serde_json::json!([tx_hash_hex])).await?;
@@ -80,8 +83,8 @@ pub async fn fetch_witness(
     let header_mix_hash = parse_hash(block["mixHash"].as_str().unwrap())?;
     let header_base_fee = parse_u64(block["baseFeePerGas"].as_str().unwrap())?;
 
-    // 3. Find which batch contains this block by scanning BlockCommit events on L1
-    let total_committed = eth_call_u64(&client, l1_rpc, diamond_proxy, "0xdb1f0bf9").await?; // getTotalBatchesCommitted()
+    // 3. Find which batch contains this block
+    let total_committed = eth_call_u64(&client, l1_rpc, diamond_proxy, "0xdb1f0bf9").await?;
     println!("  Total committed batches: {}", total_committed);
 
     let commit_info = find_batch_for_block(&client, l1_rpc, diamond_proxy, block_number).await?;
@@ -100,29 +103,8 @@ pub async fn fetch_witness(
     assert_eq!(computed, stored_batch_hash, "StoredBatchInfo hash mismatch with L1");
     println!("  StoredBatchInfo hash verified against L1");
 
-    // 6. Fetch 256 block hashes for the rolling window
-    let last_bn = commit_info.last_block_number;
-    let mut block_hashes_256 = Vec::with_capacity(256);
-    let mut target_block_index = 0u32;
-
-    for i in 0..256u64 {
-        let bn = if last_bn >= 255 { last_bn - 255 + i } else if i >= 255 - last_bn { i - (255 - last_bn) } else { block_hashes_256.push([0u8; 32]); continue; };
-        if bn == block_number { target_block_index = i as u32; }
-        if bn == 0 { block_hashes_256.push([0u8; 32]); continue; }
-        let bh = get_block_hash(&client, l2_rpc, bn).await.with_context(|| format!("block {bn}"))?;
-        block_hashes_256.push(bh);
-    }
-
-    // 7. Compute block_hashes_blake
-    let block_hashes_blake = {
-        use blake2::Digest;
-        let mut h = blake2::Blake2s256::new();
-        for bh in &block_hashes_256 { h.update(bh); }
-        let r = h.finalize();
-        let mut out = [0u8; 32]; out.copy_from_slice(&r); out
-    };
-
-    // 8. Verify state commitment preimage
+    // 6. Verify state commitment preimage (all fields from zks_getProof RPC)
+    let last_bn = state_preimage.block_number;
     {
         use blake2::Digest;
         let mut h = blake2::Blake2s256::new();
@@ -130,16 +112,25 @@ pub async fn fetch_witness(
         h.update(&leaf_count.to_be_bytes());
         h.update(&last_bn.to_be_bytes());
         h.update(&block_hashes_blake);
-        h.update(&commit_info.last_block_timestamp.to_be_bytes());
+        h.update(&state_preimage.timestamp.to_be_bytes());
         let r = h.finalize();
-        let mut computed = [0u8; 32]; computed.copy_from_slice(&r);
-        if computed != commit_info.new_state_commitment {
-            bail!("State commitment preimage mismatch!\n  expected: 0x{}\n  computed: 0x{}\n  merkle_root: 0x{}\n  leaf_count: {}\n  block_number: {}\n  block_hashes_blake: 0x{}\n  timestamp: {}",
-                hex::encode(commit_info.new_state_commitment), hex::encode(computed),
-                hex::encode(merkle_root), leaf_count, last_bn,
-                hex::encode(block_hashes_blake), commit_info.last_block_timestamp);
+        let mut computed_sc = [0u8; 32]; computed_sc.copy_from_slice(&r);
+        if computed_sc != commit_info.new_state_commitment {
+            bail!("State commitment preimage mismatch!\n  expected: 0x{}\n  computed: 0x{}",
+                hex::encode(commit_info.new_state_commitment), hex::encode(computed_sc));
         }
         println!("  State commitment preimage verified");
+    }
+
+    // 7. Fetch 256 block hashes for the rolling window
+    let mut block_hashes_256 = Vec::with_capacity(256);
+    let mut target_block_index = 0u32;
+
+    for i in 0..256u64 {
+        let bn = if last_bn >= 255 { last_bn - 255 + i } else if i >= 255 - last_bn { i - (255 - last_bn) } else { block_hashes_256.push([0u8; 32]); continue; };
+        if bn == block_number { target_block_index = i as u32; }
+        let bh = get_block_hash(&client, l2_rpc, bn).await.with_context(|| format!("block {bn}"))?;
+        block_hashes_256.push(bh);
     }
 
     Ok(Witness {
@@ -152,7 +143,7 @@ pub async fn fetch_witness(
         commitment: commit_info.commitment,
         merkle_root, leaf_count,
         last_block_number: last_bn, block_hashes_blake,
-        last_block_timestamp: commit_info.last_block_timestamp,
+        last_block_timestamp: state_preimage.timestamp,
         block_hashes_256, target_block_index, block_number,
         header_parent_hash, header_beneficiary, header_transactions_root,
         header_number: block_number, header_gas_limit, header_gas_used,

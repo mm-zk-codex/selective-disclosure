@@ -31,6 +31,24 @@ pub struct Witness {
     pub tx_hashes: Vec<[u8; 32]>,
 }
 
+/// Quick lookup: find the batch number for a given tx_hash.
+pub async fn find_batch_number(
+    client: &reqwest::Client,
+    l1_rpc: &str,
+    l2_rpc: &str,
+    diamond_proxy: &str,
+    tx_hash: &[u8; 32],
+) -> Result<u64> {
+    let tx_hash_hex = format!("0x{}", hex::encode(tx_hash));
+    let receipt: serde_json::Value = rpc(client, l2_rpc, "eth_getTransactionReceipt", &serde_json::json!([tx_hash_hex])).await?;
+    let block_number = parse_u64(receipt["blockNumber"].as_str().context("no blockNumber")?)?;
+    println!("  Transaction in L2 block {}", block_number);
+
+    let commit_info = find_batch_for_block(client, l1_rpc, diamond_proxy, block_number).await?;
+    println!("  Block {} is in batch {} (blocks {}-{})", block_number, commit_info.batch_number, commit_info.first_block_number, commit_info.last_block_number);
+    Ok(commit_info.batch_number)
+}
+
 pub async fn fetch_witness(
     l1_rpc: &str,
     l2_rpc: &str,
@@ -189,7 +207,7 @@ async fn find_batch_for_block(client: &reqwest::Client, l1_rpc: &str, diamond: &
     bail!("batch not found for block {target_block}");
 }
 
-fn parse_commit_calldata(calldata: &[u8], batch_num: u64) -> Result<CommitInfo> {
+fn parse_commit_calldata(calldata: &[u8], _batch_num: u64) -> Result<CommitInfo> {
     if calldata.len() < 4 || calldata[0..4] != [0x0d, 0xb9, 0xeb, 0x87] {
         bail!("not commitBatchesSharedBridge");
     }

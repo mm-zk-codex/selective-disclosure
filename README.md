@@ -28,14 +28,13 @@ The verifier only needs:
 
 - **`guest/`** -- Airbender ZK circuit (RISC-V guest program) that verifies the hash chain
 - **`host/`** -- Host program that fetches witness data from L1/L2 and generates/verifies proofs
-- **`tree-reader/`** -- Helper to extract Merkle tree root and leaf count from the node's database (built as part of zksync-os-server workspace)
 
 ## Prerequisites
 
 - Rust nightly (2026-02-10)
 - `cargo-airbender` CLI (`cargo install --path ../airbender-platform/crates/cargo-airbender --no-default-features`)
 - `cargo-binutils` (`cargo install cargo-binutils`)
-- Running zkSync OS chain (L2 on port 5050, L1 on port 5010)
+- Running zkSync OS chain >= v0.18.0 (needs `zks_getProof` RPC), L2 on port 5050, L1 on port 5010
 
 ## Build
 
@@ -49,32 +48,23 @@ cd host && cargo build --release && cd ..
 
 ## Usage
 
-### 1. Get Merkle Tree Preimage
-
-The state commitment preimage (merkle_root, leaf_count) must be obtained from the
-sequencer's internal database. Use the tree-reader tool:
-
-```bash
-cd ../zksync-os-server
-cargo build --release -p tree-reader
-# Copy tree DB from Docker container
-docker cp zksync-prividium-zksyncos-1:/app/db/node1/tree/ /tmp/tree-db/
-./target/release/tree-reader /tmp/tree-db/tree/ <block_number>
-```
-
-### 2. Generate Proof
-
 ```bash
 cd host
 cargo run --release -- \
   --tx-hash 0x<transaction_hash> \
   --diamond-proxy 0x<diamond_proxy_address> \
-  --merkle-root 0x<merkle_root_from_step_1> \
-  --leaf-count <leaf_count_from_step_1> \
   --run-only  # remove to generate actual proof
 ```
 
-### 3. Verify
+The host automatically:
+1. Finds which L2 block and L1 batch contain the transaction
+2. Fetches the Merkle tree root and leaf count via `zks_getProof` (by reconstructing the root from the storage proof siblings)
+3. Fetches all 256 block hashes for the rolling window
+4. Fetches the target block header and transaction list
+5. Verifies everything against the L1 `storedBatchHash`
+6. Runs (and optionally proves) the ZK circuit
+
+### Verification
 
 The proof output is `keccak256(stored_batch_hash || tx_hash)`. A verifier checks:
 
@@ -85,19 +75,23 @@ The proof output is `keccak256(stored_batch_hash || tx_hash)`. A verifier checks
 ## Example
 
 ```bash
-# Prove that tx 0x70a9f7ff... was included in the chain
 cargo run --release -- \
   --tx-hash 0x70a9f7ff5373f8e9788621daceb5b84a8df168cf1fc465778f9223e2ff9e7820 \
-  --diamond-proxy 0x18F438bC08D755E164A7AE7C077e2Ea93B0179ef \
-  --merkle-root 0x48206b49571967bbe7eb1f1c56a9bcb633e76afd53284e6c3cc1c98f02bd1aa6 \
-  --leaf-count 119
+  --diamond-proxy 0x18F438bC08D755E164A7AE7C077e2Ea93B0179ef
 ```
 
 Output:
 ```
 === Selective Disclosure Proof Generator ===
 
+Target tx: 0x70a9f7ff5373f8e9788621daceb5b84a8df168cf1fc465778f9223e2ff9e7820
+
 [1/4] Fetching witness data...
+  Transaction in L2 block 256
+  Block 256 is in batch 90 (blocks 256-256)
+  Fetching tree preimage via zks_getProof...
+  merkle_root: 0x48206b49571967bbe7eb1f1c56a9bcb633e76afd53284e6c3cc1c98f02bd1aa6
+  leaf_count: 119
   StoredBatchInfo hash verified against L1
   State commitment preimage verified
 

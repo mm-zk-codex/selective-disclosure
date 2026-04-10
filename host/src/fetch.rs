@@ -345,6 +345,11 @@ fn compute_stored_batch_hash(bn: u64, sc: &[u8;32], l1_txs: u64, poh: &[u8;32], 
     keccak256(&buf).0
 }
 
+/// Public entry point for the verifier to check storedBatchHash on L1.
+pub async fn get_stored_batch_hash_pub(client: &reqwest::Client, l1: &str, diamond: &str, batch: u64) -> Result<[u8; 32]> {
+    get_stored_batch_hash(client, l1, diamond, batch).await
+}
+
 async fn get_stored_batch_hash(client: &reqwest::Client, l1: &str, diamond: &str, batch: u64) -> Result<[u8; 32]> {
     // storedBatchHash(uint256) selector: 0xb22dd78e
     let mut data = vec![0xb2, 0x2d, 0xd7, 0x8e];

@@ -48,58 +48,75 @@ cd host && cargo build --release && cd ..
 
 ## Usage
 
+Three subcommands: `generate-vk`, `prove`, and `verify`.
+
+### 1. Generate Verification Key
+
 ```bash
 cd host
-cargo run --release -- \
-  --tx-hash 0x<transaction_hash> \
-  --diamond-proxy 0x<diamond_proxy_address> \
-  --run-only  # remove to generate actual proof
+cargo run --release -- generate-vk --output vk.bin
 ```
 
-The host automatically:
-1. Finds which L2 block and L1 batch contain the transaction
-2. Fetches the Merkle tree root and leaf count via `zks_getProof` (by reconstructing the root from the storage proof siblings)
-3. Fetches all 256 block hashes for the rolling window
-4. Fetches the target block header and transaction list
-5. Verifies everything against the L1 `storedBatchHash`
-6. Runs (and optionally proves) the ZK circuit
+The VK is derived from the guest binary and only needs to be generated once (or when the guest changes).
 
-### Verification
+### 2. Generate Proof
 
-The proof output is `keccak256(stored_batch_hash || tx_hash)`. A verifier checks:
+```bash
+cargo run --release -- prove \
+  --tx-hash 0x<transaction_hash> \
+  --diamond-proxy 0x<diamond_proxy_address> \
+  --output proof.bin \
+  --public-output public.json
+```
 
-1. The proof is valid for the claimed output
-2. `storedBatchHash(batch_number)` on L1 matches the `stored_batch_hash` in the proof
-3. The `tx_hash` in the proof matches the transaction being verified
+This fetches all witness data from L1/L2 (including the Merkle tree preimage via `zks_getProof`), runs the ZK circuit, and outputs:
+- `proof.bin` -- the serialized ZK proof
+- `public.json` -- public data (batch_number, stored_batch_hash, tx_hash, diamond_proxy)
+
+### 3. Verify
+
+```bash
+cargo run --release -- verify \
+  --proof proof.bin \
+  --vk vk.bin \
+  --public-data public.json
+```
+
+The verifier:
+1. Loads proof + VK + public data (no L2 access needed)
+2. Checks the proof output matches `keccak256(stored_batch_hash || tx_hash)`
+3. Queries L1 to confirm `storedBatchHash(batch_number)` matches
 
 ## Example
 
 ```bash
-cargo run --release -- \
-  --tx-hash 0x70a9f7ff5373f8e9788621daceb5b84a8df168cf1fc465778f9223e2ff9e7820 \
+# One-time: generate VK
+cargo run --release -- generate-vk
+
+# Prover: generate proof for a transaction
+cargo run --release -- prove \
+  --tx-hash 0x3bfc05ac296b2885a17cc1db356a2d58a2f46fc7a628290a1c20dd7426d43d8f \
   --diamond-proxy 0x18F438bC08D755E164A7AE7C077e2Ea93B0179ef
+
+# Verifier: check the proof (only needs L1 access)
+cargo run --release -- verify \
+  --proof proof.bin --vk vk.bin --public-data public.json
 ```
 
 Output:
 ```
-=== Selective Disclosure Proof Generator ===
+=== Selective Disclosure Verifier ===
 
-Target tx: 0x70a9f7ff5373f8e9788621daceb5b84a8df168cf1fc465778f9223e2ff9e7820
+  Batch: 11
+  Tx: 0x3bfc05ac296b2885a17cc1db356a2d58a2f46fc7a628290a1c20dd7426d43d8f
 
-[1/4] Fetching witness data...
-  Transaction in L2 block 256
-  Block 256 is in batch 90 (blocks 256-256)
-  Fetching tree preimage via zks_getProof...
-  merkle_root: 0x48206b49571967bbe7eb1f1c56a9bcb633e76afd53284e6c3cc1c98f02bd1aa6
-  leaf_count: 119
-  StoredBatchInfo hash verified against L1
-  State commitment preimage verified
+[1/2] Verifying proof...
+  Cryptographic proof verified against VK
 
-[3/4] Running circuit...
-  Execution OK! Cycles: 472146
+[2/2] Verifying against L1...
+  storedBatchHash(11) matches L1
 
-[4/4] Generating proof...
-  Proof verified!
+=== VERIFIED: tx 0x3bfc05ac... was included in batch 11 ===
 ```
 
 ## Architecture

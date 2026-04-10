@@ -15,6 +15,7 @@ reqwest = { version = "0.12", features = ["json"] }
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 blake2 = "0.10"
+bincode = "2"
 
 [profile.dev.package.keccak_special5]
 debug = 0

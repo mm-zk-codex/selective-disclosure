@@ -34,9 +34,9 @@ pub struct Witness {
 /// Quick lookup: find the batch number for a given tx_hash.
 pub async fn find_batch_number(
     client: &reqwest::Client,
-    l1_rpc: &str,
+    _l1_rpc: &str,
     l2_rpc: &str,
-    diamond_proxy: &str,
+    _diamond_proxy: &str,
     tx_hash: &[u8; 32],
 ) -> Result<u64> {
     let tx_hash_hex = format!("0x{}", hex::encode(tx_hash));
@@ -44,9 +44,10 @@ pub async fn find_batch_number(
     let block_number = parse_u64(receipt["blockNumber"].as_str().context("no blockNumber")?)?;
     println!("  Transaction in L2 block {}", block_number);
 
-    let commit_info = find_batch_for_block(client, l1_rpc, diamond_proxy, block_number).await?;
-    println!("  Block {} is in batch {} (blocks {}-{})", block_number, commit_info.batch_number, commit_info.first_block_number, commit_info.last_block_number);
-    Ok(commit_info.batch_number)
+    let batch = get_batch_by_block(client, l2_rpc, block_number).await?;
+    println!("  Block {} is in batch {} (blocks {}-{})", block_number, batch.batch_number,
+        batch.first_block_number, batch.last_block_number);
+    Ok(batch.batch_number)
 }
 
 pub async fn fetch_witness(
@@ -83,24 +84,25 @@ pub async fn fetch_witness(
     let header_mix_hash = parse_hash(block["mixHash"].as_str().unwrap())?;
     let header_base_fee = parse_u64(block["baseFeePerGas"].as_str().unwrap())?;
 
-    // 3. Find which batch contains this block
-    let total_committed = eth_call_u64(&client, l1_rpc, diamond_proxy, "0xdb1f0bf9").await?;
-    println!("  Total committed batches: {}", total_committed);
-
-    let commit_info = find_batch_for_block(&client, l1_rpc, diamond_proxy, block_number).await?;
-    let batch_number = commit_info.batch_number;
-    println!("  Block {} is in batch {} (blocks {}-{})", block_number, batch_number, commit_info.first_block_number, commit_info.last_block_number);
+    // 3. Get batch info from L2
+    let batch = get_batch_by_block(&client, l2_rpc, block_number).await?;
+    let batch_number = batch.batch_number;
+    println!("  Block {} is in batch {} (blocks {}-{})", block_number, batch_number,
+        batch.first_block_number, batch.last_block_number);
 
     // 4. Get storedBatchHash from L1
     let stored_batch_hash = get_stored_batch_hash(&client, l1_rpc, diamond_proxy, batch_number).await?;
 
     // 5. Verify StoredBatchInfo hash
     let computed = compute_stored_batch_hash(
-        batch_number, &commit_info.new_state_commitment, commit_info.number_of_layer1_txs,
-        &commit_info.priority_operations_hash, &commit_info.dependency_roots_rolling_hash,
-        &commit_info.l2_to_l1_logs_root_hash, &commit_info.commitment,
+        batch_number, &batch.state_commitment, batch.number_of_layer1_txs,
+        &batch.priority_operations_hash, &batch.dependency_roots_rolling_hash,
+        &batch.l2_to_l1_logs_root_hash, &batch.commitment,
     );
-    assert_eq!(computed, stored_batch_hash, "StoredBatchInfo hash mismatch with L1");
+    if computed != stored_batch_hash {
+        bail!("StoredBatchInfo hash mismatch with L1:\n  L1:       0x{}\n  computed: 0x{}",
+            hex::encode(stored_batch_hash), hex::encode(computed));
+    }
     println!("  StoredBatchInfo hash verified against L1");
 
     // 6. Verify state commitment preimage (all fields from zks_getProof RPC)
@@ -115,9 +117,9 @@ pub async fn fetch_witness(
         h.update(&state_preimage.timestamp.to_be_bytes());
         let r = h.finalize();
         let mut computed_sc = [0u8; 32]; computed_sc.copy_from_slice(&r);
-        if computed_sc != commit_info.new_state_commitment {
+        if computed_sc != batch.state_commitment {
             bail!("State commitment preimage mismatch!\n  expected: 0x{}\n  computed: 0x{}",
-                hex::encode(commit_info.new_state_commitment), hex::encode(computed_sc));
+                hex::encode(batch.state_commitment), hex::encode(computed_sc));
         }
         println!("  State commitment preimage verified");
     }
@@ -135,12 +137,12 @@ pub async fn fetch_witness(
 
     Ok(Witness {
         stored_batch_hash, batch_number,
-        state_commitment: commit_info.new_state_commitment,
-        number_of_layer1_txs: commit_info.number_of_layer1_txs,
-        priority_operations_hash: commit_info.priority_operations_hash,
-        dependency_roots_rolling_hash: commit_info.dependency_roots_rolling_hash,
-        l2_to_l1_logs_root_hash: commit_info.l2_to_l1_logs_root_hash,
-        commitment: commit_info.commitment,
+        state_commitment: batch.state_commitment,
+        number_of_layer1_txs: batch.number_of_layer1_txs,
+        priority_operations_hash: batch.priority_operations_hash,
+        dependency_roots_rolling_hash: batch.dependency_roots_rolling_hash,
+        l2_to_l1_logs_root_hash: batch.l2_to_l1_logs_root_hash,
+        commitment: batch.commitment,
         merkle_root, leaf_count,
         last_block_number: last_bn, block_hashes_blake,
         last_block_timestamp: state_preimage.timestamp,
@@ -152,12 +154,12 @@ pub async fn fetch_witness(
 }
 
 // ============================================================================
-// L1 commit calldata parsing
+// Batch info from L2 RPC (unstable_getBatchByBlockNumber)
 // ============================================================================
 #[derive(Debug, Clone)]
-pub struct CommitInfo {
+pub struct BatchInfo {
     pub batch_number: u64,
-    pub new_state_commitment: [u8; 32],
+    pub state_commitment: [u8; 32],
     pub number_of_layer1_txs: u64,
     pub priority_operations_hash: [u8; 32],
     pub dependency_roots_rolling_hash: [u8; 32],
@@ -165,168 +167,26 @@ pub struct CommitInfo {
     pub commitment: [u8; 32],
     pub first_block_number: u64,
     pub last_block_number: u64,
-    pub first_block_timestamp: u64,
-    pub last_block_timestamp: u64,
 }
 
-async fn find_batch_for_block(client: &reqwest::Client, l1_rpc: &str, diamond: &str, target_block: u64) -> Result<CommitInfo> {
-    // Get BlockCommit events: topic[1]=batchNumber, topic[2]=batchHash(state_commitment), topic[3]=commitment
-    let logs: Vec<serde_json::Value> = rpc(client, l1_rpc, "eth_getLogs", &serde_json::json!([{
-        "fromBlock": "0x1", "toBlock": "latest", "address": diamond,
-        "topics": ["0x8f2916b2f2d78cc5890ead36c06c0f6d5d112c7e103589947e8e2f0d6eddb763"]
-    }])).await?;
+async fn get_batch_by_block(client: &reqwest::Client, l2_rpc: &str, block_number: u64) -> Result<BatchInfo> {
+    let resp: serde_json::Value = rpc(client, l2_rpc, "unstable_getBatchByBlockNumber",
+        &serde_json::json!([block_number])).await
+        .context("unstable_getBatchByBlockNumber")?;
 
-    for log in logs.iter().rev() {
-        let tx_hash = log["transactionHash"].as_str().context("no txHash")?;
-        let topics = log["topics"].as_array().context("no topics")?;
-        let batch_num = parse_u64(topics[1].as_str().unwrap())?;
-        // Extract commitment from event topic[3] (public_input_hash)
-        let event_commitment = parse_hash(topics[3].as_str().unwrap())?;
+    let bi = &resp["batch_info"];
+    let br = &resp["block_range"];
 
-        let tx: serde_json::Value = rpc(client, l1_rpc, "eth_getTransactionByHash", &serde_json::json!([tx_hash])).await?;
-        let input_hex = tx["input"].as_str().context("no input")?;
-        let calldata = hex::decode(input_hex.strip_prefix("0x").unwrap_or(input_hex))?;
-
-        if let Ok(mut info) = parse_commit_calldata(&calldata, batch_num) {
-            // Use the commitment from the event (guaranteed correct)
-            info.commitment = event_commitment;
-            if target_block >= info.first_block_number && target_block <= info.last_block_number {
-                return Ok(info);
-            }
-        }
-    }
-    bail!("batch not found for block {target_block}");
-}
-
-fn parse_commit_calldata(calldata: &[u8], _batch_num: u64) -> Result<CommitInfo> {
-    if calldata.len() < 4 || calldata[0..4] != [0x0d, 0xb9, 0xeb, 0x87] {
-        bail!("not commitBatchesSharedBridge");
-    }
-
-    // commitBatchesSharedBridge(address, uint256, uint256, bytes)
-    let bytes_offset = read_u256_as_usize(&calldata[100..132]) + 4;
-    let bytes_len = read_u256_as_usize(&calldata[bytes_offset..bytes_offset + 32]);
-    let commit_data = &calldata[bytes_offset + 32..bytes_offset + 32 + bytes_len];
-
-    let version = commit_data[0];
-    if version != 0x03 && version != 0x04 { bail!("unknown version {version}"); }
-    let abi = &commit_data[1..];
-
-    // Skip StoredBatchInfo (288 bytes), then parse CommitBatchInfo array
-    let arr_offset = read_u256_as_usize(&abi[288..320]);
-    let arr_count = read_u256_as_usize(&abi[arr_offset..arr_offset + 32]);
-    if arr_count != 1 { bail!("expected 1 batch info, got {arr_count}"); }
-
-    let item_rel_offset = read_u256_as_usize(&abi[arr_offset + 32..arr_offset + 64]);
-    let p = arr_offset + 32 + item_rel_offset;
-
-    // Parse CommitBatchInfoZKsyncOS fields
-    // V30 layout (version 0x03):
-    //  0: uint64 batchNumber
-    //  1: bytes32 newStateCommitment
-    //  2: uint256 numberOfLayer1Txs
-    //  3: bytes32 priorityOperationsHash
-    //  4: bytes32 dependencyRootsRollingHash
-    //  5: bytes32 l2LogsTreeRoot
-    //  6: L2DACommitmentScheme daCommitmentScheme
-    //  7: bytes32 daCommitment
-    //  8: uint64 firstBlockTimestamp
-    //  9: uint64 firstBlockNumber
-    // 10: uint64 lastBlockTimestamp
-    // 11: uint64 lastBlockNumber
-    // 12: uint256 chainId
-    // 13: bytes operatorDAInput (offset)
-    //
-    // V31 layout (version 0x04):
-    //  0: uint64 batchNumber
-    //  1: bytes32 newStateCommitment
-    //  2: uint256 numberOfLayer1Txs
-    //  3: uint256 numberOfLayer2Txs
-    //  4: bytes32 priorityOperationsHash
-    //  5: bytes32 dependencyRootsRollingHash
-    //  6: bytes32 l2LogsTreeRoot
-    //  7: L2DACommitmentScheme daCommitmentScheme
-    //  8: bytes32 daCommitment
-    //  9: uint64 firstBlockTimestamp
-    // 10: uint64 firstBlockNumber
-    // 11: uint64 lastBlockTimestamp
-    // 12: uint64 lastBlockNumber
-    // 13: uint256 chainId
-    // 14: bytes operatorDAInput (offset)
-    // 15: uint256 slChainId
-
-    let bn = read_u64(&abi[p..p + 32]);
-    let new_state_commitment;
-    let l1_txs;
-    let l2_txs;
-    let priority_ops_hash;
-    let dep_roots_hash;
-    let l2_logs_root;
-    let _da_scheme;
-    let da_commitment;
-    let first_ts;
-    let first_bn;
-    let last_ts;
-    let last_bn;
-    let sl_chain_id;
-
-    if version == 0x03 {
-        // V30
-        new_state_commitment = read_bytes32(&abi[p + 1*32..p + 2*32]);
-        l1_txs = read_u64(&abi[p + 2*32..p + 3*32]);
-        priority_ops_hash = read_bytes32(&abi[p + 3*32..p + 4*32]);
-        dep_roots_hash = read_bytes32(&abi[p + 4*32..p + 5*32]);
-        l2_logs_root = read_bytes32(&abi[p + 5*32..p + 6*32]);
-        _da_scheme = abi[p + 6*32 + 31];
-        da_commitment = read_bytes32(&abi[p + 7*32..p + 8*32]);
-        first_ts = read_u64(&abi[p + 8*32..p + 9*32]);
-        first_bn = read_u64(&abi[p + 9*32..p + 10*32]);
-        last_ts = read_u64(&abi[p + 10*32..p + 11*32]);
-        last_bn = read_u64(&abi[p + 11*32..p + 12*32]);
-        l2_txs = 0;
-        sl_chain_id = 0;
-    } else {
-        // V31
-        new_state_commitment = read_bytes32(&abi[p + 1*32..p + 2*32]);
-        l1_txs = read_u64(&abi[p + 2*32..p + 3*32]);
-        l2_txs = read_u64(&abi[p + 3*32..p + 4*32]);
-        priority_ops_hash = read_bytes32(&abi[p + 4*32..p + 5*32]);
-        dep_roots_hash = read_bytes32(&abi[p + 5*32..p + 6*32]);
-        l2_logs_root = read_bytes32(&abi[p + 6*32..p + 7*32]);
-        _da_scheme = abi[p + 7*32 + 31];
-        da_commitment = read_bytes32(&abi[p + 8*32..p + 9*32]);
-        first_ts = read_u64(&abi[p + 9*32..p + 10*32]);
-        first_bn = read_u64(&abi[p + 10*32..p + 11*32]);
-        last_ts = read_u64(&abi[p + 11*32..p + 12*32]);
-        last_bn = read_u64(&abi[p + 12*32..p + 13*32]);
-        sl_chain_id = read_u64(&abi[p + 15*32..p + 16*32]);
-    }
-
-    // Compute commitment (public_input_hash)
-    let commitment = {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&pad32_u64(6565)); // chain_id as uint256 -- TODO: make configurable
-        buf.extend_from_slice(&first_ts.to_be_bytes());
-        buf.extend_from_slice(&last_ts.to_be_bytes());
-        buf.push(_da_scheme);
-        buf.extend_from_slice(&da_commitment);
-        buf.extend_from_slice(&pad32_u64(l1_txs));
-        if version == 0x04 { buf.extend_from_slice(&pad32_u64(l2_txs)); }
-        buf.extend_from_slice(&priority_ops_hash);
-        buf.extend_from_slice(&l2_logs_root);
-        buf.extend_from_slice(&[0u8; 32]); // upgrade_tx_hash
-        buf.extend_from_slice(&dep_roots_hash);
-        if version == 0x04 { buf.extend_from_slice(&pad32_u64(sl_chain_id)); }
-        keccak256(&buf).0
-    };
-
-    Ok(CommitInfo {
-        batch_number: bn, new_state_commitment, number_of_layer1_txs: l1_txs,
-        priority_operations_hash: priority_ops_hash,
-        dependency_roots_rolling_hash: dep_roots_hash,
-        l2_to_l1_logs_root_hash: l2_logs_root, commitment,
-        first_block_number: first_bn, last_block_number: last_bn,
-        first_block_timestamp: first_ts, last_block_timestamp: last_ts,
+    Ok(BatchInfo {
+        batch_number: bi["batch_number"].as_u64().context("no batch_number")?,
+        state_commitment: parse_hash(bi["state_commitment"].as_str().context("no state_commitment")?)?,
+        number_of_layer1_txs: bi["number_of_layer1_txs"].as_u64().context("no l1 txs")?,
+        priority_operations_hash: parse_hash(bi["priority_operations_hash"].as_str().context("no poh")?)?,
+        dependency_roots_rolling_hash: parse_hash(bi["dependency_roots_rolling_hash"].as_str().context("no drh")?)?,
+        l2_to_l1_logs_root_hash: parse_hash(bi["l2_to_l1_logs_root_hash"].as_str().context("no l2lr")?)?,
+        commitment: parse_hash(bi["commitment"].as_str().context("no commitment")?)?,
+        first_block_number: br["start"].as_u64().context("no start")?,
+        last_block_number: br["end"].as_u64().context("no end")?,
     })
 }
 

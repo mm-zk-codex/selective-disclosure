@@ -1,0 +1,9 @@
+target/
+guest/target/
+host/target/
+tree-reader/target/
+guest/dist/
+*.swp
+*.swo
+proof.bin
+vk.bin

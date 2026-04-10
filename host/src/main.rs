@@ -1,4 +1,4 @@
-use airbender_host::{Inputs, Program, Prover, Runner, Verifier, VerificationRequest};
+use airbender_host::{Inputs, Program, Prover, Verifier};
 use alloy_primitives::keccak256;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -24,6 +24,9 @@ enum Command {
         /// Output VK file
         #[arg(long, default_value = "vk.bin")]
         output: PathBuf,
+        /// Use dev (fake) proof mode
+        #[arg(long)]
+        dev: bool,
     },
 
     /// Generate a proof that a transaction was included in a committed batch
@@ -31,9 +34,9 @@ enum Command {
         /// Transaction hash (0x-prefixed)
         #[arg(long)]
         tx_hash: String,
-        /// Diamond proxy address on L1
+        /// Diamond proxy address on L1 (auto-discovered if omitted)
         #[arg(long)]
-        diamond_proxy: String,
+        diamond_proxy: Option<String>,
         /// L2 RPC URL
         #[arg(long, default_value = "http://localhost:5050")]
         l2_rpc: String,
@@ -46,9 +49,12 @@ enum Command {
         /// Output proof file
         #[arg(long, default_value = "proof.bin")]
         output: PathBuf,
-        /// Output public data file (batch_number, stored_batch_hash, tx_hash)
+        /// Output public data file
         #[arg(long, default_value = "public.json")]
         public_output: PathBuf,
+        /// Use dev (fake) proof mode instead of real CPU proof
+        #[arg(long)]
+        dev: bool,
     },
 
     /// Verify a proof against a verification key and L1 state
@@ -65,7 +71,7 @@ enum Command {
         /// L1 RPC URL (to verify storedBatchHash on-chain)
         #[arg(long, default_value = "http://localhost:5010")]
         l1_rpc: String,
-        /// Diamond proxy address on L1 (if not in public data)
+        /// Diamond proxy address on L1 (overrides public data)
         #[arg(long)]
         diamond_proxy: Option<String>,
     },
@@ -75,25 +81,38 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::GenerateVk { guest_dir, output } => cmd_generate_vk(guest_dir, output),
-        Command::Prove { tx_hash, diamond_proxy, l2_rpc, l1_rpc, guest_dir, output, public_output }
-            => cmd_prove(tx_hash, diamond_proxy, l2_rpc, l1_rpc, guest_dir, output, public_output).await,
-        Command::Verify { proof, vk, public_data, l1_rpc, diamond_proxy }
-            => cmd_verify(proof, vk, public_data, l1_rpc, diamond_proxy).await,
+        Command::GenerateVk { guest_dir, output, dev } =>
+            cmd_generate_vk(guest_dir, output, dev),
+        Command::Prove { tx_hash, diamond_proxy, l2_rpc, l1_rpc, guest_dir, output, public_output, dev } =>
+            cmd_prove(tx_hash, diamond_proxy, l2_rpc, l1_rpc, guest_dir, output, public_output, dev).await,
+        Command::Verify { proof, vk, public_data, l1_rpc, diamond_proxy } =>
+            cmd_verify(proof, vk, public_data, l1_rpc, diamond_proxy).await,
     }
 }
 
 // ============================================================================
 // generate-vk
 // ============================================================================
-fn cmd_generate_vk(guest_dir: PathBuf, output: PathBuf) -> Result<()> {
+fn cmd_generate_vk(guest_dir: PathBuf, output: PathBuf, dev: bool) -> Result<()> {
     let guest_dir = resolve_path(&guest_dir);
-    println!("Generating verification key...");
-    let program = load_program(&guest_dir)?;
 
-    // Use dev verifier for now; swap to cpu_prover-based VK for production
-    let verifier = program.dev_verifier().build().map_err(anyhow_err)?;
-    let vk = verifier.generate_vk().map_err(anyhow_err)?;
+    let vk = if dev {
+        println!("Generating dev verification key...");
+        let program = load_program(&guest_dir)?;
+        let verifier = program.dev_verifier().build().map_err(anyhow_err)?;
+        verifier.generate_vk().map_err(anyhow_err)?
+    } else {
+        println!("Generating verification key (CPU/Base level)...");
+        let app_bin = guest_dir.join("app.bin");
+        let unrolled_vk = airbender_host::compute_unrolled_vk(&app_bin, airbender_host::ProverLevel::Base)
+            .map_err(anyhow_err)?;
+        airbender_host::VerificationKey::RealUnrolled(
+            airbender_host::RealUnrolledVerificationKey {
+                level: airbender_host::ProverLevel::Base,
+                vk: unrolled_vk,
+            },
+        )
+    };
 
     write_bincode(&output, &vk)?;
     println!("VK written to {}", output.display());
@@ -104,18 +123,30 @@ fn cmd_generate_vk(guest_dir: PathBuf, output: PathBuf) -> Result<()> {
 // prove
 // ============================================================================
 async fn cmd_prove(
-    tx_hash_str: String, diamond_proxy: String, l2_rpc: String, l1_rpc: String,
+    tx_hash_str: String, diamond_proxy_override: Option<String>,
+    l2_rpc: String, l1_rpc: String,
     guest_dir: PathBuf, output: PathBuf, public_output: PathBuf,
+    dev: bool,
 ) -> Result<()> {
     let tx_hash = parse_hash32(&tx_hash_str)?;
     let guest_dir = resolve_path(&guest_dir);
+    let client = reqwest::Client::new();
 
-    println!("=== Selective Disclosure Prover ===\n");
+    println!("=== Selective Disclosure Prover{} ===\n", if dev { " (dev)" } else { "" });
     println!("Target tx: 0x{}", hex::encode(tx_hash));
 
-    // 1. Fetch witness
+    // 1. Discover diamond proxy if not provided
+    let diamond_proxy = match diamond_proxy_override {
+        Some(dp) => dp,
+        None => {
+            println!("\n  Auto-discovering diamond proxy...");
+            discover_diamond_proxy(&client, &l2_rpc, &l1_rpc).await?
+        }
+    };
+    println!("  Diamond proxy: {}", diamond_proxy);
+
+    // 2. Fetch witness
     println!("\n[1/3] Fetching witness data...");
-    let client = reqwest::Client::new();
     let batch_number = fetch::find_batch_number(&client, &l1_rpc, &l2_rpc, &diamond_proxy, &tx_hash).await?;
 
     println!("  Fetching state preimage via zks_getProof...");
@@ -129,21 +160,27 @@ async fn cmd_prove(
     println!("  Batch: {}, Block: {}, Txs: {}", w.batch_number, w.block_number, w.tx_hashes.len());
     println!("  storedBatchHash: 0x{}", hex::encode(w.stored_batch_hash));
 
-    // 2. Build inputs and prove
-    println!("\n[2/3] Generating proof...");
+    // 3. Build inputs and prove
+    println!("\n[2/3] Generating {}proof...", if dev { "dev " } else { "CPU " });
     let inputs = build_inputs(&w, &tx_hash)?;
     let program = load_program(&guest_dir)?;
 
-    let prover = program.dev_prover().build().map_err(anyhow_err)?;
-    let result = prover.prove(inputs.words()).map_err(anyhow_err)?;
+    let result = if dev {
+        let prover = program.dev_prover().build().map_err(anyhow_err)?;
+        prover.prove(inputs.words()).map_err(anyhow_err)?
+    } else {
+        let prover = program.cpu_prover().build().map_err(anyhow_err)?;
+        prover.prove(inputs.words()).map_err(anyhow_err)?
+    };
     println!("  Proof generated! Cycles: {}", result.cycles);
 
-    // Verify output commitment matches
+    // Verify output commitment
     let expected_hash = keccak256([w.stored_batch_hash, tx_hash].concat());
     let expected_words = to_u32x8(&expected_hash.0);
     assert_eq!(&result.receipt.output[..8], &expected_words, "output mismatch");
 
-    // 3. Save proof and public data
+    // 4. Save proof and public data
+    println!("\n[3/3] Saving...");
     write_bincode(&output, &result.proof)?;
     println!("  Proof written to {}", output.display());
 
@@ -198,22 +235,18 @@ async fn cmd_verify(
     let expected_hash = keccak256([stored_batch_hash, tx_hash].concat());
     let expected_words = to_u32x8(&expected_hash.0);
 
-    // For dev proofs, we need the input words too. We reconstruct the expected output only.
-    // For real proofs, verify_real_proof_with_vk only needs the expected output.
     match &proof {
-        airbender_host::Proof::Dev(_) => {
-            // Dev proofs need a program-based verifier with input words.
-            // Since the verifier doesn't have the full inputs, we check the output hash.
-            println!("  (dev proof - checking output commitment)");
-            let dev_proof = match &proof {
-                airbender_host::Proof::Dev(p) => p,
-                _ => unreachable!(),
-            };
-            let proof_output = &dev_proof.receipt.output;
-            if proof_output[..8] != expected_words {
+        airbender_host::Proof::Real(real_proof) => {
+            airbender_host::verify_real_proof_with_vk(
+                real_proof, &vk, Some(&expected_words),
+            ).map_err(anyhow_err)?;
+            println!("  Cryptographic proof verified against VK");
+        }
+        airbender_host::Proof::Dev(dev_proof) => {
+            println!("  (dev proof - checking output commitment only)");
+            if dev_proof.receipt.output[..8] != expected_words {
                 bail!("Proof output mismatch");
             }
-            // Check VK matches (app_bin_hash)
             match &vk {
                 airbender_host::VerificationKey::Dev(dev_vk) => {
                     if dev_vk.app_bin_hash != dev_proof.app_bin_hash {
@@ -222,13 +255,7 @@ async fn cmd_verify(
                 }
                 _ => bail!("VK type doesn't match proof type (expected Dev)"),
             }
-            println!("  Proof output and VK verified");
-        }
-        airbender_host::Proof::Real(real_proof) => {
-            airbender_host::verify_real_proof_with_vk(
-                real_proof, &vk, Some(&expected_words),
-            ).map_err(anyhow_err)?;
-            println!("  Cryptographic proof verified against VK");
+            println!("  Dev proof output and VK verified");
         }
     }
 
@@ -249,7 +276,51 @@ async fn cmd_verify(
 }
 
 // ============================================================================
-// Helpers
+// Diamond proxy auto-discovery
+// ============================================================================
+async fn discover_diamond_proxy(client: &reqwest::Client, l2_rpc: &str, l1_rpc: &str) -> Result<String> {
+    // 1. Get bridgehub from L2
+    let bridgehub: String = rpc_call(client, l2_rpc, "zks_getBridgehubContract", &serde_json::json!([])).await
+        .context("zks_getBridgehubContract")?;
+    println!("  Bridgehub: {}", bridgehub);
+
+    // 2. Get chain ID from L2
+    let chain_id_hex: String = rpc_call(client, l2_rpc, "eth_chainId", &serde_json::json!([])).await
+        .context("eth_chainId")?;
+    let chain_id = u64::from_str_radix(chain_id_hex.strip_prefix("0x").unwrap_or(&chain_id_hex), 16)?;
+    println!("  Chain ID: {}", chain_id);
+
+    // 3. Call bridgehub.getZKChain(chainId) on L1
+    // Selector: keccak256("getZKChain(uint256)")[:4] = 0xe680c4c1
+    let mut calldata = vec![0xe6, 0x80, 0xc4, 0xc1];
+    calldata.extend_from_slice(&pad32_u64(chain_id));
+    let data_hex = format!("0x{}", hex::encode(&calldata));
+
+    let resp: String = rpc_call(client, l1_rpc, "eth_call",
+        &serde_json::json!([{"to": bridgehub, "data": data_hex}, "latest"]),
+    ).await.context("bridgehub.getZKChain")?;
+
+    // Response is an ABI-encoded address (32 bytes, last 20 are the address)
+    let bytes = hex::decode(resp.strip_prefix("0x").unwrap_or(&resp))?;
+    if bytes.len() < 32 {
+        bail!("unexpected response from getZKChain");
+    }
+    let address = format!("0x{}", hex::encode(&bytes[12..32]));
+    Ok(address)
+}
+
+async fn rpc_call<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client, url: &str, method: &str, params: &serde_json::Value,
+) -> Result<T> {
+    let body = serde_json::json!({"jsonrpc":"2.0","method":method,"params":params,"id":1});
+    let resp: serde_json::Value = client.post(url).json(&body).send().await?.json().await?;
+    if let Some(e) = resp.get("error") { bail!("RPC {method}: {e}"); }
+    serde_json::from_value(resp.get("result").context(format!("no result from {method}"))?.clone())
+        .context(format!("parse {method}"))
+}
+
+// ============================================================================
+// Shared helpers
 // ============================================================================
 fn build_inputs(w: &fetch::Witness, tx_hash: &[u8; 32]) -> Result<Inputs> {
     let mut inputs = Inputs::new();
@@ -313,6 +384,12 @@ fn to_u32x8(h: &[u8; 32]) -> [u32; 8] {
     let mut r = [0u32; 8];
     for i in 0..8 { r[i] = u32::from_le_bytes([h[i*4], h[i*4+1], h[i*4+2], h[i*4+3]]); }
     r
+}
+
+fn pad32_u64(v: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[24..32].copy_from_slice(&v.to_be_bytes());
+    out
 }
 
 fn anyhow_err(e: impl std::fmt::Display) -> anyhow::Error { anyhow::anyhow!("{e}") }
